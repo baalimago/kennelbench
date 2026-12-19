@@ -35,7 +35,7 @@ const responsesSSE = `event: response.created
 data: {"type":"response.created","response":{"model":"gpt-r","usage":null}}
 
 event: response.completed
-data: {"type":"response.completed","response":{"model":"gpt-r","usage":{"input_tokens":30,"input_tokens_details":{"cached_tokens":10},"output_tokens":5}}}
+data: {"type":"response.completed","response":{"model":"gpt-r","usage":{"input_tokens":35,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},"output_tokens":5}}}
 
 `
 
@@ -152,7 +152,7 @@ func TestTokensByModel(t *testing.T) {
 	want := map[string]Tokens{
 		"claude-x":     {Input: 10, Output: 42, CacheWrite: 100, CacheRead: 1000},
 		"gpt-x":        {Input: 30, Output: 7, CacheRead: 20},
-		"gpt-r":        {Input: 20, Output: 5, CacheRead: 10},
+		"gpt-r":        {Input: 20, Output: 5, CacheWrite: 5, CacheRead: 10},
 		"gemini-x-001": {Input: 40, Output: 12, CacheRead: 60},
 	}
 	if len(got) != len(want) {

@@ -1,10 +1,9 @@
 # clai (github.com/baalimago/clai) on top of a language image (BASE is
-# psts-lang-<language>). Built static with go install in a Go stage, so the
-# language image needs no Go. clai's file tools wrap system programs and only
-# load when they are on PATH, so those are installed too.
+# psts-lang-<language>). Built static in a Go stage, so the language image
+# needs no Go. clai's file tools wrap system programs and only load when they
+# are on PATH, so those are installed too.
 ARG BASE
 FROM golang:1 AS clai
-# main until baalimago/clai#194 (DeepSeek URL, Anthropic tool args) is released.
 ARG CLAI_VERSION=main
 RUN CGO_ENABLED=0 GOBIN=/out go install github.com/baalimago/clai@${CLAI_VERSION}
 

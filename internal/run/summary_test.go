@@ -70,7 +70,7 @@ func TestTurnCost(t *testing.T) {
 	if cost, turns, src, _ := r.turnCost("output\ncost\n", nil); cost != 1.25 || turns != 42 || src != results.CostHarness {
 		t.Fatalf("reported: %v %v %q", cost, turns, src)
 	}
-	before := m.ByModel()
+	before := m.ByModelUsage()
 	resp, err := http.Post(m.URL()+"/v1/messages", "application/json", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +87,112 @@ func TestTurnCost(t *testing.T) {
 	if src != results.CostListPrice || cost != 3 || models["claude-sonnet-5-5"] != 3 {
 		t.Fatalf("priced: %v %q %v", cost, src, models)
 	}
-	if cost, _, src, _ := r.turnCost("", m.ByModel()); cost != 0 || src != "" {
+	if cost, _, src, _ := r.turnCost("", m.ByModelUsage()); cost != 0 || src != "" {
 		t.Fatalf("no tokens in the turn: %v %q", cost, src)
+	}
+}
+
+func TestTurnCostUsesCompleteProviderCost(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"model":"openai/gpt-6-luna","usage":{"prompt_tokens":1000,"completion_tokens":50,"cost":0.0125,"prompt_tokens_details":{"cached_tokens":400,"cache_write_tokens":100}}}`)
+	}))
+	defer up.Close()
+	m, err := meter.Start("127.0.0.1:0", meter.Config{Upstream: up.URL, KeyHeader: "Authorization", Key: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := &runner{harness: fakeHarness{}, meter: m, auth: harness.Auth{ProviderCost: true}}
+
+	before := m.ByModelUsage()
+	resp, err := http.Post(m.URL()+"/api/v1/chat/completions", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for i := 0; i < 200; i++ {
+		if _, c := m.Total(); c >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cost, _, src, models := r.turnCost("", before)
+	if src != results.CostProvider || cost != 0.0125 || models["openai/gpt-6-luna"] != 0.0125 {
+		t.Fatalf("provider cost: %v %q %v", cost, src, models)
+	}
+}
+
+func TestTurnCostRejectsIncompleteProviderCost(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/costed" {
+			fmt.Fprint(w, `{"model":"openai/gpt-6-luna","usage":{"prompt_tokens":100,"completion_tokens":5,"cost":0.01}}`)
+			return
+		}
+		fmt.Fprint(w, `{"model":"anthropic/claude-sonnet-5-5","usage":{"prompt_tokens":1000000,"completion_tokens":0}}`)
+	}))
+	defer up.Close()
+	m, err := meter.Start("127.0.0.1:0", meter.Config{Upstream: up.URL, KeyHeader: "Authorization", Key: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := &runner{harness: fakeHarness{}, meter: m, auth: harness.Auth{ProviderCost: true}}
+
+	before := m.ByModelUsage()
+	for _, path := range []string{"/costed", "/missing"} {
+		resp, err := http.Post(m.URL()+path, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	for i := 0; i < 200; i++ {
+		if _, c := m.Total(); c >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cost, _, src, models := r.turnCost("", before); cost != 0 || src != "" || models["openai/gpt-6-luna"] != 0 {
+		t.Fatalf("incomplete provider cost gave %v %q %v", cost, src, models)
+	}
+}
+
+func TestTurnCostProviderWithoutCallsHasNoSource(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer up.Close()
+	m, err := meter.Start("127.0.0.1:0", meter.Config{Upstream: up.URL, KeyHeader: "Authorization", Key: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := &runner{harness: fakeHarness{}, meter: m, auth: harness.Auth{ProviderCost: true}}
+	if cost, _, src, _ := r.turnCost("", nil); cost != 0 || src != "" {
+		t.Fatalf("turn without calls gave %v %q", cost, src)
+	}
+}
+
+func TestCostSource(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		reported, priced, provider bool
+		want                       string
+	}{
+		{name: "none"},
+		{name: "harness", reported: true, want: results.CostHarness},
+		{name: "list price", priced: true, want: results.CostListPrice},
+		{name: "provider", provider: true, want: results.CostProvider},
+		{name: "mixed", reported: true, provider: true, want: results.CostMixed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &runner{reported: tc.reported, priced: tc.priced, provider: tc.provider}
+			if got := r.costSource(); got != tc.want {
+				t.Fatalf("costSource = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

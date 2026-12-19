@@ -1,6 +1,7 @@
 package clai
 
 import (
+	"io/fs"
 	"os"
 	"reflect"
 	"strings"
@@ -177,7 +178,39 @@ func TestCommand(t *testing.T) {
 	if got := h.Command(harness.Turn{Prompt: "p", Auth: auth("deepseek")}); !reflect.DeepEqual(got[5:9], []string{"deepseek-flash", "deepseek", "DEEPSEEK_API_KEY", `https://api\.deepseek\.com`}) {
 		t.Fatalf("deepseek: %q", got[5:9])
 	}
+	for _, model := range []string{"", "openai/gpt-6-luna", "or:openai/gpt-6-luna"} {
+		got := h.Command(harness.Turn{Prompt: "p", Model: model, Auth: auth("openrouter")})
+		if !reflect.DeepEqual(got[5:9], []string{"or:openai/gpt-6-luna", "openrouter", "OPENROUTER_API_KEY", `https://openrouter\.ai`}) {
+			t.Errorf("openrouter model %q: %q", model, got[5:9])
+		}
+	}
 	if _, err := build.ReadFile("profile.json"); err != nil {
 		t.Fatalf("profile.json is not in the build context: %v", err)
+	}
+	dockerfile, err := build.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dockerfile), "go install github.com/baalimago/clai@${CLAI_VERSION}") || strings.Contains(string(dockerfile), "clai-src") {
+		t.Fatalf("default Dockerfile does not install clai@main:\n%s", dockerfile)
+	}
+}
+
+func TestClaiBuildSource(t *testing.T) {
+	t.Setenv(sourceEnv, "")
+	if spec := (clai{}).Spec(); len(spec.BuildContexts) != 0 {
+		t.Fatalf("default build has local contexts: %v", spec.BuildContexts)
+	}
+	t.Setenv(sourceEnv, "/tmp/other-clai")
+	spec := (clai{}).Spec()
+	if got := spec.BuildContexts["clai-src"]; got != "/tmp/other-clai" {
+		t.Fatalf("source override = %q", got)
+	}
+	dockerfile, err := fs.ReadFile(spec.Build, "Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dockerfile), "COPY --from=clai-src") {
+		t.Fatalf("local Dockerfile does not use the source context:\n%s", dockerfile)
 	}
 }

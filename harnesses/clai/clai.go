@@ -6,14 +6,19 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
+	"testing/fstest"
 
 	"github.com/baalimago/product-story-testsuite/internal/harness"
 )
 
 //go:embed Dockerfile profile.json
 var build embed.FS
+
+//go:embed Dockerfile.local profile.json
+var localBuild embed.FS
 
 func init() { harness.Register(clai{}) }
 
@@ -29,13 +34,18 @@ const baseURLEnv = "PSTS_CLAI_BASE_URL"
 // default for that provider (v1.14.0). The model is always passed, since
 // clai's overall default depends on which API keys a fresh config saw.
 var vendor = map[string]struct{ prefix, model string }{
-	"anthropic": {prefix: "anthropic", model: "claude-sonnet-5-5"}, // anthropic.Default
-	"openai":    {prefix: "openai", model: "gpt-6-luna"},           // openai.GptDefault
-	"deepseek":  {prefix: "deepseek", model: "deepseek-flash"},     // deepseek.Default
+	"anthropic":  {prefix: "anthropic", model: "claude-sonnet-5-5"},     // anthropic.Default
+	"openai":     {prefix: "openai", model: "gpt-6-luna"},               // openai.GptDefault
+	"deepseek":   {prefix: "deepseek", model: "deepseek-flash"},         // deepseek.Default
+	"openrouter": {prefix: "openrouter", model: "or:openai/gpt-6-luna"}, // openrouter.Default
 }
 
+// sourceEnv selects a local clai checkout for a pre-release Docker build.
+// Empty installs clai@main and needs no sibling checkout.
+const sourceEnv = "PSTS_CLAI_SOURCE"
+
 func (clai) Spec() harness.Spec {
-	return harness.Spec{
+	spec := harness.Spec{
 		Name:    "clai",
 		Build:   build,
 		Version: []string{"sh", "-c", `clai version | sed -n 's/^version: //p'`},
@@ -43,6 +53,7 @@ func (clai) Spec() harness.Spec {
 			{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Header: "x-api-key", Upstream: "https://api.anthropic.com", BaseURLEnv: baseURLEnv},
 			{Name: "openai", Env: "OPENAI_API_KEY", Header: "Authorization", Upstream: "https://api.openai.com", BaseURLEnv: baseURLEnv},
 			{Name: "deepseek", Env: "DEEPSEEK_API_KEY", Header: "Authorization", Upstream: "https://api.deepseek.com", BaseURLEnv: baseURLEnv},
+			{Name: "openrouter", Env: "OPENROUTER_API_KEY", Header: "Authorization", Upstream: "https://openrouter.ai", BaseURLEnv: baseURLEnv, ProviderCost: true},
 		},
 		StateDir: "/psts-state",
 		Env: map[string]string{
@@ -54,6 +65,22 @@ func (clai) Spec() harness.Spec {
 			"NO_COLOR":        "1",
 		},
 	}
+	if source := os.Getenv(sourceEnv); source != "" {
+		dockerfile, err := localBuild.ReadFile("Dockerfile.local")
+		if err != nil {
+			panic(err)
+		}
+		profile, err := localBuild.ReadFile("profile.json")
+		if err != nil {
+			panic(err)
+		}
+		spec.Build = fstest.MapFS{
+			"Dockerfile":   {Data: dockerfile},
+			"profile.json": {Data: profile},
+		}
+		spec.BuildContexts = map[string]string{"clai-src": source}
+	}
+	return spec
 }
 
 // script points clai at the meter, then runs the turn. clai keeps each
@@ -112,6 +139,9 @@ func (clai) Command(t harness.Turn) []string {
 	if model == "" {
 		model = v.model
 	}
+	if t.Auth.Name == "openrouter" && !strings.HasPrefix(model, "or:") {
+		model = "or:" + model
+	}
 	resume := ""
 	if t.Resume {
 		resume = "1"
@@ -169,8 +199,8 @@ func (clai) Parse(line string) []harness.Event {
 		}
 	case "diagnostic":
 		if r.Name == "clai.run_summary" {
-			// Cost is left to psts: clai's estimate has no price for
-			// every model, the meter's tokens do.
+			// Cost is left to psts: clai's estimate is incomplete. The meter
+			// supplies provider cost or tokens at list price.
 			return []harness.Event{{Kind: harness.Done, Failed: r.Facts.Outcome != "done" && r.Facts.End != "achieved"}}
 		}
 		if r.Level == "warn" || r.Level == "error" {

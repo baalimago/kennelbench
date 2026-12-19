@@ -146,6 +146,7 @@ type runner struct {
 	cost     float64            // what finished turns cost (cost_source says how it is known)
 	priced   bool               // some turn's cost is the metered tokens at list price
 	reported bool               // some turn's cost is what the harness reported
+	provider bool               // some turn's cost is what the provider reported
 	models   map[string]float64 // model -> cost over the run
 
 	story []suite.Version // the versions this run goes through
@@ -595,7 +596,7 @@ func (r *runner) replay(ctx context.Context, it *status.Item, v suite.Version, r
 func (r *runner) agent(ctx context.Context, it *status.Item, v suite.Version, round int, prompt string) error {
 	start := time.Now()
 	before, callsBefore := r.meter.Total()
-	byModelBefore := r.meter.ByModel()
+	byModelBefore := r.meter.ByModelUsage()
 	phase := it.Begin(results.PhaseAgent, func() string {
 		t, calls := r.meter.Total()
 		return fmt.Sprintf("%s tok · %d calls", status.Count(sub(t, before).Total()), calls-callsBefore)
@@ -670,6 +671,7 @@ func (r *runner) agent(ctx context.Context, it *status.Item, v suite.Version, ro
 	r.cost += cost
 	r.priced = r.priced || source == results.CostListPrice
 	r.reported = r.reported || source == results.CostHarness
+	r.provider = r.provider || source == results.CostProvider
 	if r.models == nil {
 		r.models = map[string]float64{}
 	}
@@ -790,11 +792,10 @@ func (r *runner) step(s results.Step) {
 	fmt.Fprintf(r.stepsFile, "%s\n", b)
 }
 
-// turnCost is what one agent turn cost: what the harness reported, or,
-// when it reports nothing, the tokens the meter counted during the turn at
-// list price. It also says which (results.CostHarness, CostListPrice, or
-// "" when neither is known) and the cost per model.
-func (r *runner) turnCost(log string, before map[string]meter.Tokens) (float64, int64, string, map[string]float64) {
+// turnCost is what one agent turn cost: what the harness or provider
+// reported, or the metered tokens at list price. It also says which and
+// the cost per model. An incomplete source gives no cost.
+func (r *runner) turnCost(log string, before map[string]meter.ModelUsage) (float64, int64, string, map[string]float64) {
 	res := harness.Read(r.harness, log)
 	if res.Reported {
 		return res.CostUSD, res.Turns, results.CostHarness, res.Models
@@ -803,9 +804,34 @@ func (r *runner) turnCost(log string, before map[string]meter.Tokens) (float64, 
 	for m := range res.Models {
 		models[m] = 0
 	}
+	if r.auth.ProviderCost {
+		cost, calls := 0.0, int64(0)
+		providerModels := map[string]float64{}
+		for m, usage := range r.meter.ByModelUsage() {
+			previous := before[m]
+			d := ModelUsageDelta(usage, previous)
+			if d.Calls == 0 {
+				continue
+			}
+			calls += d.Calls
+			c, ok := d.ProviderCost()
+			if !ok {
+				return 0, res.Turns, "", models
+			}
+			cost += c
+			providerModels[m] = c
+		}
+		if calls == 0 {
+			return 0, res.Turns, "", models
+		}
+		for m, c := range providerModels {
+			models[m] = c
+		}
+		return cost, res.Turns, results.CostProvider, models
+	}
 	cost, priced, unpriced := 0.0, false, false
-	for m, t := range r.meter.ByModel() {
-		d := sub(t, before[m])
+	for m, usage := range r.meter.ByModelUsage() {
+		d := sub(usage.Tokens, before[m].Tokens)
 		if d.Total() == 0 {
 			continue
 		}
@@ -824,6 +850,16 @@ func (r *runner) turnCost(log string, before map[string]meter.Tokens) (float64, 
 		return 0, res.Turns, "", models
 	}
 	return cost, res.Turns, results.CostListPrice, models
+}
+
+// ModelUsageDelta returns what one turn added to a model's metered usage.
+func ModelUsageDelta(a, b meter.ModelUsage) meter.ModelUsage {
+	return meter.ModelUsage{
+		Tokens:    sub(a.Tokens, b.Tokens),
+		CostUSD:   a.CostUSD - b.CostUSD,
+		Calls:     a.Calls - b.Calls,
+		CostCalls: a.CostCalls - b.CostCalls,
+	}
 }
 
 // summarise folds one version's steps into its summary.
@@ -997,14 +1033,7 @@ func (r *runner) finish(err error) {
 		rec.AgentCPUSeconds += v.AgentCPUSeconds
 	}
 	rec.Models = modelUse(r.models)
-	switch {
-	case r.reported && r.priced:
-		rec.CostSource = results.CostMixed
-	case r.reported:
-		rec.CostSource = results.CostHarness
-	case r.priced:
-		rec.CostSource = results.CostListPrice
-	}
+	rec.CostSource = r.costSource()
 	switch {
 	case errors.Is(err, ErrBudget):
 		rec.Stopped = "token budget spent"
@@ -1018,6 +1047,27 @@ func (r *runner) finish(err error) {
 	r.board.Close()
 	r.board.Println("")
 	writeSummary(r.board, *rec, r.cfg.Out)
+}
+
+func (r *runner) costSource() string {
+	sources := 0
+	for _, present := range []bool{r.reported, r.provider, r.priced} {
+		if present {
+			sources++
+		}
+	}
+	if sources > 1 {
+		return results.CostMixed
+	}
+	switch {
+	case r.reported:
+		return results.CostHarness
+	case r.provider:
+		return results.CostProvider
+	case r.priced:
+		return results.CostListPrice
+	}
+	return ""
 }
 
 func writeSummary(p *status.Board, rec results.Run, out string) {

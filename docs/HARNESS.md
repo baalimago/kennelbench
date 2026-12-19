@@ -326,9 +326,11 @@ cost. Harnesses that report their own cost (Claude Code does, also on a
 subscription, as the API price) are taken at their word. For the others,
 psts prices the tokens the meter counted, per model that answered (the
 meter reads the `model` of every response), at the list prices in
-`internal/pricing/<provider>.json`. `cost_source` says which: `harness`,
-`list-price`, or `mixed`. A turn that used a model with no list price gets
-no cost at all rather than a partial one: add the model to the price file.
+`internal/pricing/<provider>.json`. An auth can instead select the provider's
+exact `usage.cost`. `cost_source` says which: `harness`, `provider`,
+`list-price`, or `mixed`. A turn with an unpriced model, no model calls, or a
+call that omitted provider cost gets no cost at all rather than a partial one:
+add the model to the price file or fix the provider response.
 `models` in `run.json` is the cost per model either way.
 
 ## Keeping the agent from peeking

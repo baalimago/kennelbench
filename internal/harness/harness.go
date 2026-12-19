@@ -43,6 +43,9 @@ type Spec struct {
 	// "ARG BASE" and "FROM ${BASE}" (the language image) and installs the
 	// harness system-wide, plus any files it copies.
 	Build fs.FS
+	// BuildContexts are additional named Docker build contexts. A path is
+	// read from the host at build time; it can hold uncommitted source.
+	BuildContexts map[string]string
 	// Version is the argv that prints the harness's version, recorded in
 	// run.json (the leaderboard groups by it).
 	Version []string
@@ -71,6 +74,10 @@ type Auth struct {
 	// BaseURLPath is added to the meter's URL for BaseURLEnv, for harnesses
 	// that expect the version path in their base URL (".../v1").
 	BaseURLPath string
+	// ProviderCost says the provider reports the exact cost of every call.
+	// psts uses usage.cost instead of list prices, and records no cost when
+	// any model call in a turn omitted it.
+	ProviderCost bool
 }
 
 // Turn is one run of the harness.
@@ -206,7 +213,29 @@ func BuildImage(ctx context.Context, h Harness, language, base string) error {
 		return fmt.Errorf("harness %s: build context: %w", h.Spec().Name, err)
 	}
 	tag := Image(h, language)
-	cmd := exec.CommandContext(ctx, "docker", "build", "-q", "--build-arg", "BASE="+base, "-t", tag, filepath.Clean(dir))
+	args := []string{"build", "-q", "--build-arg", "BASE=" + base, "-t", tag}
+	names := make([]string, 0, len(h.Spec().BuildContexts))
+	for name := range h.Spec().BuildContexts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		source := h.Spec().BuildContexts[name]
+		info, err := os.Stat(source)
+		if err != nil {
+			return fmt.Errorf("harness %s: build context %s: %w", h.Spec().Name, name, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("harness %s: build context %s is not a directory: %s", h.Spec().Name, name, source)
+		}
+		abs, err := filepath.Abs(source)
+		if err != nil {
+			return fmt.Errorf("harness %s: build context %s: %w", h.Spec().Name, name, err)
+		}
+		args = append(args, "--build-context", name+"="+abs)
+	}
+	args = append(args, filepath.Clean(dir))
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("build image %s: %w\n%s", tag, err, out)

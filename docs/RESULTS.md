@@ -106,7 +106,7 @@ Report files:
 |------|-------------|-----|
 | `run.json` | run | provenance and totals, with a `versions` summary |
 | `steps.jsonl` | phase of a round of a version | the raw measurements |
-| `model-calls.jsonl` | model call | tokens and status per call, no content |
+| `model-calls.jsonl` | model call | tokens, status and provider cost when reported, no content |
 | `reports/<v>-r<round>.md`, `.json` | test run | what the agent was told |
 | `logs/<v>-r<round>-agent.log` | agent turn | the harness's own output |
 | `workspace/` | | the agent's working folder as the run left it |
@@ -155,7 +155,10 @@ Provenance: `psts`, `language`, `language_name` (as the task named it),
 digests), limits, `max_tokens`, `rounds`, `started`, `ended`, `stopped`.
 
 Totals: `tokens_*`, `model_calls`, `harness_cost_usd`, `agent_seconds`,
-`agent_cpu_seconds`, `versions_passed`.
+`agent_cpu_seconds`, `versions_passed`. `cost_source` is `harness`, `provider`,
+`list-price`, `mixed`, or empty when no turn has a complete cost. `provider`
+means every model call reported exact `usage.cost`; a missing cost gives the
+turn no cost rather than a list-price fallback.
 
 `versions`, one per spec version: `passed`, `fix_rounds`,
 `first_try_passed`, `first_try_tests` (every test passed on the first try), `first_try_gate` (and the speed gate too), `final_passed`, `tests_total`, `tokens_total`,

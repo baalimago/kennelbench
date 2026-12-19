@@ -42,6 +42,19 @@ func (t *Tokens) add(o Tokens) {
 	t.CacheRead += o.CacheRead
 }
 
+// ModelUsage is one model's metered tokens and provider-reported cost.
+type ModelUsage struct {
+	Tokens
+	CostUSD   float64
+	Calls     int64
+	CostCalls int64
+}
+
+// ProviderCost returns the exact cost only when every call reported it.
+func (u ModelUsage) ProviderCost() (float64, bool) {
+	return u.CostUSD, u.Calls > 0 && u.Calls == u.CostCalls
+}
+
 // Config sets up a Meter.
 type Config struct {
 	Upstream  string // e.g. https://api.anthropic.com
@@ -61,7 +74,7 @@ type Meter struct {
 	ln       net.Listener
 	mu       sync.Mutex
 	total    Tokens
-	byModel  map[string]Tokens
+	byModel  map[string]ModelUsage
 	calls    int64
 	limitHit bool
 	logMu    sync.Mutex
@@ -77,7 +90,7 @@ func Start(addr string, cfg Config) (*Meter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("meter: listen on %s: %w", addr, err)
 	}
-	m := &Meter{cfg: cfg, ln: ln, byModel: map[string]Tokens{}}
+	m := &Meter{cfg: cfg, ln: ln, byModel: map[string]ModelUsage{}}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(up)
@@ -100,7 +113,7 @@ func Start(addr string, cfg Config) (*Meter, error) {
 		// An unreachable provider is the agent's problem to report; keep it
 		// off the terminal, where it would break the status line.
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			m.finish(r.URL.Path, http.StatusBadGateway, "", Tokens{}, 0)
+			m.finish(r.URL.Path, http.StatusBadGateway, "", ModelUsage{}, 0)
 			http.Error(w, "psts meter: provider unreachable: "+err.Error(), http.StatusBadGateway)
 		},
 	}
@@ -152,12 +165,16 @@ func (m *Meter) record(delta Tokens) {
 	}
 }
 
-func (m *Meter) finish(path string, status int, model string, t Tokens, took time.Duration) {
+func (m *Meter) finish(path string, status int, model string, usage ModelUsage, took time.Duration) {
+	t := usage.Tokens
 	m.mu.Lock()
 	m.calls++
-	if t.Total() > 0 {
+	if usage.Calls > 0 {
 		bm := m.byModel[model]
-		bm.add(t)
+		bm.Tokens.add(t)
+		bm.Calls++
+		bm.CostUSD += usage.CostUSD
+		bm.CostCalls += usage.CostCalls
 		m.byModel[model] = bm
 	}
 	m.mu.Unlock()
@@ -167,6 +184,7 @@ func (m *Meter) finish(path string, status int, model string, t Tokens, took tim
 	line, _ := json.Marshal(map[string]any{
 		"at": time.Now().UTC().Format(time.RFC3339Nano), "path": path, "status": status,
 		"model": model, "tokens": t, "ms": took.Milliseconds(),
+		"cost_usd": usage.CostUSD, "cost_reported": usage.CostCalls > 0,
 	})
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
@@ -203,7 +221,7 @@ func (m *Meter) counting(resp *http.Response) io.ReadCloser {
 		}
 		body.Close()
 		pw.Close()
-		m.finish(path, status, counter.model, counter.seen, time.Since(start))
+		m.finish(path, status, counter.model, counter.result(), time.Since(start))
 	}()
 	return pr
 }
@@ -212,8 +230,22 @@ func (m *Meter) counting(resp *http.Response) io.ReadCloser {
 // a response, providers repeat or grow counts (Anthropic's message_start then
 // message_delta), so each field is the maximum seen, and only growth counts.
 type usageCounter struct {
-	seen  Tokens
-	model string // the model that answered, from the first "model" seen
+	seen      Tokens
+	model     string // the model that answered, from the first "model" seen
+	usage     bool
+	costUSD   float64
+	costFound bool
+}
+
+func (c *usageCounter) result() ModelUsage {
+	calls, costCalls := int64(0), int64(0)
+	if c.usage {
+		calls = 1
+	}
+	if c.costFound {
+		costCalls = 1
+	}
+	return ModelUsage{Tokens: c.seen, CostUSD: c.costUSD, Calls: calls, CostCalls: costCalls}
 }
 
 func (c *usageCounter) observe(data []byte) Tokens {
@@ -225,19 +257,23 @@ func (c *usageCounter) observe(data []byte) Tokens {
 		c.model = findModel(v, 0)
 	}
 	next := c.seen
+	costFound := false
+	var costUSD float64
 	walkUsage(v, func(u map[string]any) {
+		c.usage = true
 		cacheRead := num(u, "cache_read_input_tokens") + nested(u, "prompt_tokens_details", "cached_tokens") + nested(u, "input_tokens_details", "cached_tokens")
+		cacheWrite := num(u, "cache_creation_input_tokens") + nested(u, "prompt_tokens_details", "cache_write_tokens") + nested(u, "input_tokens_details", "cache_write_tokens")
 		input := num(u, "input_tokens") + num(u, "prompt_tokens")
 		if _, openai := u["prompt_tokens"]; openai {
-			cached := nested(u, "prompt_tokens_details", "cached_tokens")
+			cached := cacheRead
 			if cached == 0 {
 				// Moonshot (Kimi) puts the cache hits next to prompt_tokens.
 				cached = num(u, "cached_tokens")
 				cacheRead += cached
 			}
-			input -= cached // OpenAI's prompt count includes cached
+			input -= cached + cacheWrite // OpenAI's prompt count includes cache reads and writes
 		} else if _, resp := u["input_tokens_details"]; resp {
-			input -= nested(u, "input_tokens_details", "cached_tokens")
+			input -= nested(u, "input_tokens_details", "cached_tokens") + nested(u, "input_tokens_details", "cache_write_tokens")
 		}
 		if _, gemini := u["promptTokenCount"]; gemini {
 			// Gemini's prompt count includes cached tokens; thinking is billed as output.
@@ -247,7 +283,7 @@ func (c *usageCounter) observe(data []byte) Tokens {
 		t := Tokens{
 			Input:      input,
 			Output:     num(u, "output_tokens") + num(u, "completion_tokens") + num(u, "candidatesTokenCount") + num(u, "thoughtsTokenCount"),
-			CacheWrite: num(u, "cache_creation_input_tokens"),
+			CacheWrite: cacheWrite,
 			CacheRead:  cacheRead,
 		}
 		if _, gemini := u["promptTokenCount"]; gemini {
@@ -260,7 +296,15 @@ func (c *usageCounter) observe(data []byte) Tokens {
 		next.Output = max(next.Output, t.Output)
 		next.CacheWrite = max(next.CacheWrite, t.CacheWrite)
 		next.CacheRead = max(next.CacheRead, t.CacheRead)
+		if cost, ok := u["cost"].(float64); ok {
+			costUSD = max(costUSD, cost)
+			costFound = true
+		}
 	})
+	if costFound {
+		c.costUSD = max(c.costUSD, costUSD)
+		c.costFound = true
+	}
 	delta := Tokens{
 		Input: next.Input - c.seen.Input, Output: next.Output - c.seen.Output,
 		CacheWrite: next.CacheWrite - c.seen.CacheWrite, CacheRead: next.CacheRead - c.seen.CacheRead,
@@ -296,14 +340,23 @@ func nested(m map[string]any, obj, key string) int64 {
 	return num(inner, key)
 }
 
-// ByModel returns the tokens counted so far per model that answered, as
-// the responses name it ("" when a response named none).
-func (m *Meter) ByModel() map[string]Tokens {
+// ByModelUsage returns the tokens and provider cost counted per model that
+// answered, as the responses name it ("" when a response named none).
+func (m *Meter) ByModelUsage() map[string]ModelUsage {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[string]Tokens, len(m.byModel))
+	out := make(map[string]ModelUsage, len(m.byModel))
 	for k, v := range m.byModel {
 		out[k] = v
+	}
+	return out
+}
+
+// ByModel returns the tokens counted so far per model.
+func (m *Meter) ByModel() map[string]Tokens {
+	out := map[string]Tokens{}
+	for model, usage := range m.ByModelUsage() {
+		out[model] = usage.Tokens
 	}
 	return out
 }

@@ -1,0 +1,19 @@
+# Development build for a clai checkout that is not released yet. Select it
+# with PSTS_CLAI_SOURCE; the default Dockerfile installs clai@main instead.
+ARG BASE
+FROM golang:1 AS clai
+COPY --from=clai-src / /src
+WORKDIR /src
+RUN CGO_ENABLED=0 GOBIN=/out go install -buildvcs=false .
+
+FROM ${BASE}
+COPY --from=clai /out/clai /usr/local/bin/clai
+COPY profile.json /opt/psts/clai-profile.json
+RUN set -eu; \
+    tools="ripgrep tree jq file rsync"; \
+    if command -v apt-get >/dev/null; then \
+      apt-get update && apt-get install -y --no-install-recommends $tools && rm -rf /var/lib/apt/lists/*; \
+    elif command -v apk >/dev/null; then \
+      apk add --no-cache $tools; \
+    fi; \
+    clai version

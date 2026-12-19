@@ -41,6 +41,7 @@ func init() { harness.Register(myHarness{}) }
 |-------|---------|
 | `Name` | what `psts grade <language> <name>` takes; the folder's name |
 | `Build` | the docker build context, usually the embedded `Dockerfile`. It starts with `ARG BASE` / `FROM ${BASE}` (the language image, `psts-lang-<language>`) and installs the harness system-wide. The result is tagged `psts-<language>-<name>` |
+| `BuildContexts` | named host directories passed to `docker build --build-context`. A Dockerfile can copy a local source checkout, including uncommitted changes |
 | `Version` | argv printing the harness version, recorded in `run.json`; the leaderboard groups by it |
 | `Auth` | ways to reach a provider. `-auth <name>` picks one, else the first whose `Env` is set on the host. See below |
 | `Env` | extra env vars for the container |
@@ -58,6 +59,7 @@ The agent never holds a real credential. Each `Auth` says:
 | `Upstream` | the provider's base URL, e.g. `https://api.openai.com` |
 | `BaseURLEnv` | the variable the harness reads its base URL from; psts sets it to the meter |
 | `BaseURLPath` | added to the meter URL in `BaseURLEnv`, for harnesses that expect `/v1` in it |
+| `ProviderCost` | use the provider's exact `usage.cost`; a turn gets no cost when any model call omitted it |
 
 The meter forwards every request to `Upstream`, counts the tokens of every
 response (Anthropic Messages, OpenAI Chat Completions and Responses) and
@@ -90,8 +92,9 @@ harness's JSON event stream if it has one.
 
 If the harness reports no cost, leave `CostUSD` at 0: psts prices the
 metered tokens at list price (`internal/pricing/<provider>.json`) and marks
-`cost_source: list-price` in `run.json`. Add the provider's models there if
-they are missing; a turn with an unpriced model gets no cost.
+`cost_source: list-price` in `run.json`. An auth with `ProviderCost` instead
+uses exact provider cost and marks `cost_source: provider`. Add the provider's
+models to the price file if they are missing; an incomplete cost gives no cost.
 
 Test `Parse` against output captured from a real run of the harness.
 
@@ -104,7 +107,7 @@ Test `Parse` against output captured from a real run of the harness.
 | `gemini` | done: Gemini API key; priced at list price |
 | `pi` | done: Anthropic, OpenAI or DeepSeek API key; priced at list price |
 | `deepseek` | done: DeepSeek API key; DeepSeek Harness (dsh), priced at list price |
-| `clai` | done: Anthropic, OpenAI or DeepSeek API key, psts system prompt, loop mode; priced at list price |
+| `clai` | done: Anthropic, OpenAI, DeepSeek or OpenRouter API key, psts system prompt, loop mode; OpenRouter uses provider cost, the others list price |
 | `kimi` | done: Moonshot API key; Kimi Code CLI, priced at list price |
 | `qwen-code` | done: Alibaba Model Studio (DashScope) API key; priced at list price |
 | `opencode` | done: Anthropic or OpenAI API key; priced at list price |

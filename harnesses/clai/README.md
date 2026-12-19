@@ -1,8 +1,7 @@
 # clai
 
-[clai](https://github.com/baalimago/clai), built with `go install` in a Go
-build stage (`CLAI_VERSION` build arg, default `main` until
-baalimago/clai#194 is released) and copied onto the language image, with
+[clai](https://github.com/baalimago/clai), installed from `main` in a Go
+build stage and copied onto the language image, with
 `ripgrep tree jq file rsync` so all of its file tools load. clai is the
 harness for running "vanilla" models: psts sets the system prompt, clai
 supplies the tools and the agent loop. One turn is
@@ -16,12 +15,19 @@ ANTHROPIC_API_KEY=sk-ant-… psts grade go clai                        # claude-
 ANTHROPIC_API_KEY=sk-ant-… psts grade go clai -model claude-opus-5-5
 OPENAI_API_KEY=sk-…        psts grade go clai -auth openai            # gpt-6-luna
 DEEPSEEK_API_KEY=sk-…      psts grade go clai -auth deepseek          # deepseek-flash
+OPENROUTER_API_KEY=sk-or-… psts grade go clai -auth openrouter        # or:openai/gpt-6-luna
 ```
 
-- **Auth.** `anthropic`, `openai` or `deepseek`, whichever key is set, in
-  that order. `-model` has to be that provider's model: clai picks the vendor
-  from the model name. Without `-model` it is clai's default for the
-  provider.
+- **Source.** By default, Docker installs `github.com/baalimago/clai@main`.
+  Set `CLAI_VERSION` in the Dockerfile to select another released revision.
+  For a pre-release checkout, set `PSTS_CLAI_SOURCE` to its host path. This
+  selects `Dockerfile.local` and passes the checkout as the named `clai-src`
+  build context, including uncommitted changes.
+- **Auth.** `anthropic`, `openai`, `deepseek` or `openrouter`, whichever key
+  is set, in that order. `-model` has to be that provider's model: clai picks
+  the vendor from the model name. OpenRouter models take the `or:` prefix;
+  the harness adds it when it is missing. Without `-model` it is clai's
+  default for the provider.
 - **System prompt.** [`profile.json`](profile.json), copied into the image
   and passed with `-prp`: a short, model-neutral "you work alone, decide for
   yourself, build and run what you write" prompt, plus every tool. Edit it
@@ -53,15 +59,19 @@ DEEPSEEK_API_KEY=sk-…      psts grade go clai -auth deepseek          # deepse
   in every iteration of the loop then in use. Conversation titles
   (`-summarize`) are off: they are extra model calls that aren't the agent's
   work.
-- **Cost.** Priced from the meter's tokens at list price
-  (`internal/pricing/anthropic.json`, `openai.json`, `deepseek.json`), not
-  from clai's estimate.
+- **Cost.** OpenRouter uses the exact `usage.cost` from every model response
+  and records `cost_source: provider`. A repeated streaming cost is cumulative,
+  so the meter keeps the latest maximum, not the sum. A turn with no calls or
+  any call that omitted cost gets no cost. The other providers use the meter's
+  tokens at list price (`internal/pricing/anthropic.json`, `openai.json`,
+  `deepseek.json`), not clai's estimate.
 
 ## clai fixes this needs (baalimago/clai#194)
 
 - The DeepSeek vendor ignored the model file's `url` and always called
   api.deepseek.com, so it couldn't go through the meter. Fixed in the PR.
-  xai, mistral, gemini, openrouter, berget and inception have the same
+  The local OpenRouter fix does the same for openrouter.ai.
+  xai, mistral, gemini, berget and inception have the same
   pattern.
 - The Anthropic vendor streamed a tool call's input JSON as reply text, so
   the `reply` before a `tool_call` ended in its arguments. Fixed in the PR;
@@ -75,3 +85,14 @@ command.
 `testdata/` is real `clai -json` output from the wrapper (clai v1.14.0 with
 #194), against a scripted Anthropic Messages, OpenAI Responses and Chat
 Completions server behind psts's meter.
+
+The local OpenRouter fix also derives the price-catalog URL from the configured
+chat endpoint. Chat completions, catalog requests and modality lookups use the
+meter's rewritten host.
+
+Run the scripted container test with a local source checkout. The test builds
+`psts-go-clai`. It uses fake credentials and no paid inference.
+
+```bash
+PSTS_DOCKER_TESTS=1 PSTS_CLAI_SOURCE=/path/to/clai go test ./harnesses/clai -run TestOpenRouterDockerIntegration -v -count=1
+```
